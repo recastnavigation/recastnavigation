@@ -615,7 +615,8 @@ static const int RC_AREA_BORDER = 0x20000;
 enum rcBuildContoursFlags
 {
 	RC_CONTOUR_TESS_WALL_EDGES = 0x01,	///< Tessellate solid (impassable) edges during contour simplification.
-	RC_CONTOUR_TESS_AREA_EDGES = 0x02	///< Tessellate edges between areas during contour simplification.
+	RC_CONTOUR_TESS_AREA_EDGES = 0x02,	///< Tessellate edges between areas during contour simplification.
+	RC_CONTOUR_TESS_HEIGHT_ERROR = 0x04	///< Tessellate any edge, including edges between regions, where the contour height deviates from the simplified edge.
 };
 
 /// Applied to the region id field of contour vertices in order to extract the region id.

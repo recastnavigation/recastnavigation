@@ -19,12 +19,14 @@ target_sources(Tests PRIVATE
 	Contrib/catch2/catch_amalgamated.cpp
 	Detour/Tests_Detour.cpp
 	DetourCrowd/Tests_DetourPathCorridor.cpp
+	DetourTileCache/Tests_DetourTileCacheBuilder.cpp
 	Recast/Tests_Alloc.cpp
 	Recast/Tests_Recast.cpp
+	Recast/Tests_RecastContour.cpp
 	Recast/Tests_RecastFilter.cpp
 	Recast/Tests_RecastRasterization.cpp
 )
 
-target_link_libraries(Tests PRIVATE Recast Detour DetourCrowd)
+target_link_libraries(Tests PRIVATE Recast Detour DetourCrowd DetourTileCache)
 
 add_test(NAME Tests COMMAND Tests)

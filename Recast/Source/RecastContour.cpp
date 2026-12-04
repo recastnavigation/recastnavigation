@@ -85,12 +85,14 @@ static int getCornerHeight(int x, int y, int i, int dir,
 		const int d = (j+3) & 0x3;
 		
 		// The vertex is a border vertex there are two same exterior cells in a row,
-		// followed by two interior cells and none of the regions are out of bounds.
+		// followed by two interior cells of different regions in the same area and
+		// none of the regions are out of bounds.
 		const bool twoSameExts = (regs[a] & regs[b] & RC_BORDER_REG) != 0 && regs[a] == regs[b];
 		const bool twoInts = ((regs[c] | regs[d]) & RC_BORDER_REG) == 0;
 		const bool intsSameArea = (regs[c]>>16) == (regs[d]>>16);
+		const bool intsDifferentRegs = regs[c] != regs[d];
 		const bool noZeros = regs[a] != 0 && regs[b] != 0 && regs[c] != 0 && regs[d] != 0;
-		if (twoSameExts && twoInts && intsSameArea && noZeros)
+		if (twoSameExts && twoInts && intsSameArea && intsDifferentRegs && noZeros)
 		{
 			isBorderVertex = true;
 			break;
@@ -206,8 +208,31 @@ static float distancePtSeg(const int x, const int z,
 	return dx*dx + dz*dz;
 }
 
+// Returns the vertical distance between point (x,y,z) and segment p-q, measured against the segment's
+// height at the closest point in the xz-plane.
+static float heightDistancePtSeg(const int x, const int y, const int z,
+								 const int px, const int py, const int pz,
+								 const int qx, const int qy, const int qz)
+{
+	float pqx = (float)(qx - px);
+	float pqz = (float)(qz - pz);
+	float dx = (float)(x - px);
+	float dz = (float)(z - pz);
+	float d = pqx*pqx + pqz*pqz;
+	float t = pqx*dx + pqz*dz;
+	if (d > 0)
+		t /= d;
+	if (t < 0)
+		t = 0;
+	else if (t > 1)
+		t = 1;
+	
+	return rcAbs((float)py + t*(float)(qy - py) - (float)y);
+}
+
 static void simplifyContour(rcTempVector<int>& points, rcTempVector<int>& simplified,
-							const float maxError, const int maxEdgeLen, const int buildFlags)
+							const float maxError, const float maxHeightError, const int maxEdgeLen,
+							const int buildFlags)
 {
 	// Add initial points.
 	bool hasConnections = false;
@@ -291,16 +316,20 @@ static void simplifyContour(rcTempVector<int>& points, rcTempVector<int>& simpli
 		int ii = (i+1) % (simplified.size()/4);
 		
 		int ax = simplified[i*4+0];
+		int ay = simplified[i*4+1];
 		int az = simplified[i*4+2];
 		int ai = simplified[i*4+3];
 
 		int bx = simplified[ii*4+0];
+		int by = simplified[ii*4+1];
 		int bz = simplified[ii*4+2];
 		int bi = simplified[ii*4+3];
 
 		// Find maximum deviation from the segment.
 		float maxd = 0;
 		int maxi = -1;
+		float maxdy = 0;
+		int maxiy = -1;
 		int ci, cinc, endi;
 
 		// Traverse the segment in lexilogical order so that the
@@ -318,6 +347,7 @@ static void simplifyContour(rcTempVector<int>& points, rcTempVector<int>& simpli
 			ci = (bi+cinc) % pn;
 			endi = ai;
 			rcSwap(ax, bx);
+			rcSwap(ay, by);
 			rcSwap(az, bz);
 		}
 		
@@ -325,22 +355,44 @@ static void simplifyContour(rcTempVector<int>& points, rcTempVector<int>& simpli
 		if ((points[ci*4+3] & RC_CONTOUR_REG_MASK) == 0 ||
 			(points[ci*4+3] & RC_AREA_BORDER))
 		{
-			while (ci != endi)
+			for (int cj = ci; cj != endi; cj = (cj+cinc) % pn)
 			{
-				float d = distancePtSeg(points[ci*4+0], points[ci*4+2], ax, az, bx, bz);
+				float d = distancePtSeg(points[cj*4+0], points[cj*4+2], ax, az, bx, bz);
 				if (d > maxd)
 				{
 					maxd = d;
-					maxi = ci;
+					maxi = cj;
 				}
-				ci = (ci+cinc) % pn;
 			}
 		}
 		
+		// Optionally tessellate any edge, including the edges between regions, where the
+		// height of the raw contour deviates from the simplified segment. Without this, an
+		// edge that spans a change in slope (such as the top and bottom of a staircase) is
+		// simplified into a single straight segment and the resulting polygons cut through
+		// the walkable surface.
+		if (buildFlags & RC_CONTOUR_TESS_HEIGHT_ERROR)
+		{
+			for (int cj = ci; cj != endi; cj = (cj+cinc) % pn)
+			{
+				float dy = heightDistancePtSeg(points[cj*4+0], points[cj*4+1], points[cj*4+2],
+											   ax, ay, az, bx, by, bz);
+				if (dy > maxdy)
+				{
+					maxdy = dy;
+					maxiy = cj;
+				}
+			}
+		}
 		
 		// If the max deviation is larger than accepted error,
 		// add new point, else continue to next segment.
+		int newi = -1;
 		if (maxi != -1 && maxd > (maxError*maxError))
+			newi = maxi;
+		else if (maxiy != -1 && maxdy > maxHeightError)
+			newi = maxiy;
+		if (newi != -1)
 		{
 			// Add space for the new point.
 			simplified.resize(simplified.size()+4);
@@ -353,10 +405,10 @@ static void simplifyContour(rcTempVector<int>& points, rcTempVector<int>& simpli
 				simplified[j*4+3] = simplified[(j-1)*4+3];
 			}
 			// Add the point.
-			simplified[(i+1)*4+0] = points[maxi*4+0];
-			simplified[(i+1)*4+1] = points[maxi*4+1];
-			simplified[(i+1)*4+2] = points[maxi*4+2];
-			simplified[(i+1)*4+3] = maxi;
+			simplified[(i+1)*4+0] = points[newi*4+0];
+			simplified[(i+1)*4+1] = points[newi*4+1];
+			simplified[(i+1)*4+2] = points[newi*4+2];
+			simplified[(i+1)*4+3] = newi;
 		}
 		else
 		{
@@ -808,6 +860,12 @@ static void mergeRegionHoles(rcContext* ctx, rcContourRegion& region)
 ///
 /// Setting @p maxEdgeLength to zero will disabled the edge length feature.
 ///
+/// If #RC_CONTOUR_TESS_HEIGHT_ERROR is set in @p buildFlags, vertices are also added to any
+/// edge, including the edges between regions, wherever the height of the raw contour deviates
+/// from the simplified edge by more than @p maxError. (Converted from voxels to world units using
+/// the cell size, i.e. a maximum vertical deviation of <tt>maxError * cs</tt>.) This keeps the
+/// polygon mesh vertices on changes of slope, such as the top and bottom of stairs and ramps.
+///
 /// See the #rcConfig documentation for more information on the configuration parameters.
 ///
 /// @see rcAllocContourSet, rcCompactHeightfield, rcContourSet, rcConfig
@@ -822,6 +880,9 @@ bool rcBuildContours(rcContext* ctx, const rcCompactHeightfield& chf,
 	const int borderSize = chf.borderSize;
 	
 	rcScopedTimer timer(ctx, RC_TIMER_BUILD_CONTOURS);
+	
+	// The maximum vertical deviation, in cell height units, matching maxError in world units.
+	const float maxHeightError = chf.ch > 0 ? maxError * chf.cs / chf.ch : maxError;
 	
 	rcVcopy(cset.bmin, chf.bmin);
 	rcVcopy(cset.bmax, chf.bmax);
@@ -919,7 +980,7 @@ bool rcBuildContours(rcContext* ctx, const rcCompactHeightfield& chf,
 				ctx->stopTimer(RC_TIMER_BUILD_CONTOURS_TRACE);
 				
 				ctx->startTimer(RC_TIMER_BUILD_CONTOURS_SIMPLIFY);
-				simplifyContour(verts, simplified, maxError, maxEdgeLen, buildFlags);
+				simplifyContour(verts, simplified, maxError, maxHeightError, maxEdgeLen, buildFlags);
 				removeDegenerateSegments(simplified);
 				ctx->stopTimer(RC_TIMER_BUILD_CONTOURS_SIMPLIFY);
 				

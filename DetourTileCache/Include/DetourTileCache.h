@@ -90,6 +90,10 @@ struct dtTileCacheParams
 	float maxSimplificationError;
 	int maxTiles;
 	int maxObstacles;
+	/// If greater than zero, the contours are also tessellated wherever their height deviates from the
+	/// simplified edges by more than this. Keeps polygon vertices on changes of slope, such as the top and
+	/// bottom of stairs and ramps. [Units: wu]
+	float maxSimplificationHeightError;
 };
 
 struct dtTileCacheMeshProcess

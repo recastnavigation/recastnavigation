@@ -712,8 +712,10 @@ dtStatus dtTileCache::buildNavMeshTile(const dtCompressedTileRef ref, dtNavMesh*
 	bc.lcset = dtAllocTileCacheContourSet(m_talloc);
 	if (!bc.lcset)
 		return DT_FAILURE | DT_OUT_OF_MEMORY;
+	const float maxHeightErrorVx = m_params.maxSimplificationHeightError > 0 && m_params.ch > 0
+		? m_params.maxSimplificationHeightError / m_params.ch : 0.0f;
 	status = dtBuildTileCacheContours(m_talloc, *bc.layer, walkableClimbVx,
-									  m_params.maxSimplificationError, *bc.lcset);
+									  m_params.maxSimplificationError, *bc.lcset, maxHeightErrorVx);
 	if (dtStatusFailed(status))
 		return status;
 	
