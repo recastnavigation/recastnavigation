@@ -391,14 +391,19 @@ dtStatus dtBuildTileCacheRegions(dtTileCacheAlloc* alloc,
 
 
 
-static bool appendVertex(dtTempContour& cont, const int x, const int y, const int z, const int r)
+static bool appendVertex(dtTempContour& cont, const int x, const int y, const int z, const int r,
+						 const bool keepHeightChanges)
 {
 	// Try to merge with existing segments.
 	if (cont.nverts > 1)
 	{
 		unsigned char* pa = &cont.verts[(cont.nverts-2)*4];
 		unsigned char* pb = &cont.verts[(cont.nverts-1)*4];
-		if ((int)pb[3] == r)
+		// When the height of the contour matters, only merge vertices which stay on a straight line in height too.
+		const int pdist = dtAbs((int)pb[0] - (int)pa[0]) + dtAbs((int)pb[2] - (int)pa[2]);
+		const int ndist = dtAbs(x - (int)pb[0]) + dtAbs(z - (int)pb[2]);
+		const bool straightHeight = !keepHeightChanges || ((int)pb[1] - (int)pa[1]) * ndist == (y - (int)pb[1]) * pdist;
+		if ((int)pb[3] == r && straightHeight)
 		{
 			if (pa[0] == pb[0] && (int)pb[0] == x)
 			{
@@ -457,7 +462,7 @@ static unsigned char getNeighbourReg(dtTileCacheLayer& layer,
 	return layer.regs[ib];
 }
 
-static bool walkContour(dtTileCacheLayer& layer, int x, int y, dtTempContour& cont)
+static bool walkContour(dtTileCacheLayer& layer, int x, int y, dtTempContour& cont, const bool keepHeightChanges)
 {
 	const int w = (int)layer.header->width;
 	const int h = (int)layer.header->height;
@@ -506,7 +511,7 @@ static bool walkContour(dtTileCacheLayer& layer, int x, int y, dtTempContour& co
 			}
 			
 			// Try to merge with previous vertex.
-			if (!appendVertex(cont, px, (int)layer.heights[x+y*w], pz,rn))
+			if (!appendVertex(cont, px, (int)layer.heights[x+y*w], pz, rn, keepHeightChanges))
 				return false;
 			
 			ndir = (dir+1) & 0x3;  // Rotate CW
@@ -562,7 +567,29 @@ static float distancePtSeg(const int x, const int z,
 	return dx*dx + dz*dz;
 }
 
-static void simplifyContour(dtTempContour& cont, const float maxError)
+// Returns the vertical distance between point (x,y,z) and segment p-q, measured against the segment's
+// height at the closest point in the xz-plane.
+static float heightDistancePtSeg(const int x, const int y, const int z,
+								 const int px, const int py, const int pz,
+								 const int qx, const int qy, const int qz)
+{
+	float pqx = (float)(qx - px);
+	float pqz = (float)(qz - pz);
+	float dx = (float)(x - px);
+	float dz = (float)(z - pz);
+	float d = pqx*pqx + pqz*pqz;
+	float t = pqx*dx + pqz*dz;
+	if (d > 0)
+		t /= d;
+	if (t < 0)
+		t = 0;
+	else if (t > 1)
+		t = 1;
+	
+	return dtAbs((float)py + t*(float)(qy - py) - (float)y);
+}
+
+static void simplifyContour(dtTempContour& cont, const float maxError, const float maxHeightError)
 {
 	cont.npoly = 0;
 	
@@ -616,15 +643,19 @@ static void simplifyContour(dtTempContour& cont, const float maxError)
 		
 		const int ai = (int)cont.poly[i];
 		const int ax = (int)cont.verts[ai*4+0];
+		const int ay = (int)cont.verts[ai*4+1];
 		const int az = (int)cont.verts[ai*4+2];
 		
 		const int bi = (int)cont.poly[ii];
 		const int bx = (int)cont.verts[bi*4+0];
+		const int by = (int)cont.verts[bi*4+1];
 		const int bz = (int)cont.verts[bi*4+2];
 		
 		// Find maximum deviation from the segment.
 		float maxd = 0;
 		int maxi = -1;
+		float maxdy = 0;
+		int maxiy = -1;
 		int ci, cinc, endi;
 		
 		// Traverse the segment in lexilogical order so that the
@@ -652,18 +683,36 @@ static void simplifyContour(dtTempContour& cont, const float maxError)
 				maxd = d;
 				maxi = ci;
 			}
+			// Optionally also find the largest deviation in height, so that edges which span
+			// a change in slope (such as the top and bottom of a staircase) are not simplified
+			// into a single straight segment.
+			if (maxHeightError > 0)
+			{
+				float dy = heightDistancePtSeg(cont.verts[ci*4+0], cont.verts[ci*4+1], cont.verts[ci*4+2],
+											   ax, ay, az, bx, by, bz);
+				if (dy > maxdy)
+				{
+					maxdy = dy;
+					maxiy = ci;
+				}
+			}
 			ci = (ci+cinc) % cont.nverts;
 		}
 		
 		
 		// If the max deviation is larger than accepted error,
 		// add new point, else continue to next segment.
+		int newi = -1;
 		if (maxi != -1 && maxd > (maxError*maxError))
+			newi = maxi;
+		else if (maxHeightError > 0 && maxiy != -1 && maxdy > maxHeightError)
+			newi = maxiy;
+		if (newi != -1)
 		{
 			cont.npoly++;
 			for (int j = cont.npoly-1; j > i; --j)
 				cont.poly[j] = cont.poly[j-1];
-			cont.poly[i+1] = (unsigned short)maxi;
+			cont.poly[i+1] = (unsigned short)newi;
 		}
 		else
 		{
@@ -748,7 +797,7 @@ static unsigned char getCornerHeight(dtTileCacheLayer& layer,
 dtStatus dtBuildTileCacheContours(dtTileCacheAlloc* alloc,
 								  dtTileCacheLayer& layer,
 								  const int walkableClimb, 	const float maxError,
-								  dtTileCacheContourSet& lcset)
+								  dtTileCacheContourSet& lcset, const float maxHeightError)
 {
 	dtAssert(alloc);
 
@@ -792,14 +841,14 @@ dtStatus dtBuildTileCacheContours(dtTileCacheAlloc* alloc,
 			cont.reg = ri;
 			cont.area = layer.areas[idx];
 			
-			if (!walkContour(layer, x, y, temp))
+			if (!walkContour(layer, x, y, temp, maxHeightError > 0))
 			{
 				// Too complex contour.
 				// Note: If you hit here ofte, try increasing 'maxTempVerts'.
 				return DT_FAILURE | DT_BUFFER_TOO_SMALL;
 			}
 			
-			simplifyContour(temp, maxError);
+			simplifyContour(temp, maxError, maxHeightError);
 			
 			// Store contour.
 			cont.nverts = temp.nverts;
@@ -829,6 +878,21 @@ dtStatus dtBuildTileCacheContours(dtTileCacheAlloc* alloc,
 						dst[3] = nei - 0xf8;
 					if (shouldRemove)
 						dst[3] |= 0x80;
+				}
+				
+				// Keep the vertices on tile borders which were added to follow the height of the contour.
+				if (maxHeightError > 0)
+				{
+					for (int i = 0; i < cont.nverts; ++i)
+					{
+						unsigned char* v = &cont.verts[i*4];
+						if ((v[3] & 0x80) == 0)
+							continue;
+						const unsigned char* pv = &cont.verts[((i+cont.nverts-1) % cont.nverts)*4];
+						const unsigned char* nv = &cont.verts[((i+1) % cont.nverts)*4];
+						if (heightDistancePtSeg(v[0], v[1], v[2], pv[0], pv[1], pv[2], nv[0], nv[1], nv[2]) > maxHeightError)
+							v[3] &= ~0x80;
+					}
 				}
 			}
 		}
