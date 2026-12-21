@@ -690,3 +690,56 @@ TEST_CASE("rcRasterizeTriangles", "[recast]")
 		REQUIRE(!solid.spans[1 + 2 * width]->next);
 	}
 }
+
+TEST_CASE("rcBuildPolyMeshDetail covers a quad once with nearly cocircular samples", "[recast]")
+{
+	// Two height changes produce four interior samples. In #347 the
+	// tessellation includes both diagonals of a nearly cyclic quad.
+	rcContext ctx(false);
+	const int width = 11;
+	const int height = 17;
+	const float bmin[] = { 0, 0, 0 };
+	const float bmax[] = { width, 10, height };
+	rcHeightfield hf;
+	REQUIRE(rcCreateHeightfield(&ctx, hf, width, height, bmin, bmax, 1.0f, 0.1f));
+	for (int z = 0; z < height; ++z)
+	{
+		for (int x = 0; x < width; ++x)
+		{
+			unsigned short top = 4;
+			if (x == 4 && z == 14)
+				top = 6;
+			if (x == 8 && z == 6)
+				top = 3;
+			REQUIRE(rcAddSpan(&ctx, hf, x, z, 0, top, RC_WALKABLE_AREA, 0));
+		}
+	}
+
+	rcCompactHeightfield chf;
+	rcContourSet contours;
+	rcPolyMesh mesh;
+	rcPolyMeshDetail detail;
+	REQUIRE(rcBuildCompactHeightfield(&ctx, 4, 3, hf, chf));
+	REQUIRE(rcBuildRegionsMonotone(&ctx, chf, 0, 0, 0));
+	REQUIRE(rcBuildContours(&ctx, chf, 1.3f, 0, contours));
+	REQUIRE(rcBuildPolyMesh(&ctx, contours, 6, mesh));
+	REQUIRE(mesh.npolys == 1);
+	REQUIRE(mesh.nverts == 4);
+	REQUIRE(rcBuildPolyMeshDetail(&ctx, mesh, chf, 2.0f, 0.075f, detail));
+
+	// Check coverage without prescribing a particular diagonal or triangle order.
+	REQUIRE(detail.nverts == 8);
+	CHECK(detail.ntris == 2 * detail.nverts - mesh.nverts - 2);
+	float area = 0;
+	for (int i = 0; i < detail.ntris; ++i)
+	{
+		const unsigned char* t = &detail.tris[4 * i];
+		const float* a = &detail.verts[3 * t[0]];
+		const float* b = &detail.verts[3 * t[1]];
+		const float* c = &detail.verts[3 * t[2]];
+		const float twiceArea = (b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[2] - a[2]);
+		CHECK(twiceArea > 0);
+		area += 0.5f * twiceArea;
+	}
+	CHECK(area == Catch::Approx(width * height));
+}
