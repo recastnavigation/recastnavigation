@@ -438,16 +438,6 @@ static void simplifyContour(rcTempVector<int>& points, rcTempVector<int>& simpli
 			}
 		}
 	}
-	
-	for (int i = 0; i < simplified.size()/4; ++i)
-	{
-		// The edge vertex flag is take from the current raw point,
-		// and the neighbour region is take from the next raw point.
-		const int ai = (simplified[i*4+3]+1) % pn;
-		const int bi = simplified[i*4+3];
-		simplified[i*4+3] = (points[ai*4+3] & (RC_CONTOUR_REG_MASK|RC_AREA_BORDER)) | (points[bi*4+3] & RC_BORDER_VERTEX);
-	}
-	
 }
 
 static int calcAreaOfPolygon2D(const int* verts, const int nverts)
@@ -592,6 +582,286 @@ static void removeDegenerateSegments(rcTempVector<int>& simplified)
 	}
 }
 
+
+// Until the crossing pass finishes, the fourth component is the raw
+// vertex index. This disambiguates repeated corners on a contour.
+struct ContourEdge
+{
+	rcContour* contour;
+	int index;
+
+	const int* start() const { return contour->verts + index*4; }
+	const int* end() const { return contour->verts + next(index, contour->nverts)*4; }
+	int span() const { return (end()[3] - start()[3] + contour->nrverts) % contour->nrverts; }
+	int rawIndex(int offset) const { return (start()[3] + offset) % contour->nrverts; }
+	const int* raw(int offset) const { return contour->rverts + rawIndex(offset)*4; }
+	int neighbour() const { return raw(1)[3] & RC_CONTOUR_REG_MASK; }
+};
+
+static bool findReverseEdge(const rcContourSet& cset, const ContourEdge& edge, ContourEdge& reverse)
+{
+	const int reg = edge.neighbour();
+	if (!reg)
+		return true; // Wall.
+	if (reg & RC_BORDER_REG)
+		return false; // Never split a tile portal independently.
+	for (int i = 0; i < cset.nconts; ++i)
+	{
+		rcContour& c = cset.conts[i];
+		if (c.reg != reg)
+			continue;
+		for (int j = 0; j < c.nverts; ++j)
+		{
+			const ContourEdge other = { &c, j };
+			if (vequal(other.start(), edge.end()) && vequal(other.end(), edge.start()) &&
+				other.start()[1] == edge.end()[1] && other.end()[1] == edge.start()[1] &&
+				other.neighbour() == edge.contour->reg && other.span() == edge.span())
+			{
+				reverse = other;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+struct ContourBounds
+{
+	int minx, minz, maxx, maxz;
+
+	static ContourBounds fromEdge(const int* a, const int* b)
+	{
+		const ContourBounds bounds = {
+			rcMin(a[0], b[0]), rcMin(a[2], b[2]), rcMax(a[0], b[0]), rcMax(a[2], b[2])
+		};
+		return bounds;
+	}
+
+	void include(const int* p)
+	{
+		minx = rcMin(minx, p[0]);
+		minz = rcMin(minz, p[2]);
+		maxx = rcMax(maxx, p[0]);
+		maxz = rcMax(maxz, p[2]);
+	}
+
+	bool overlaps(const ContourBounds& b) const
+	{
+		// Keep touching boxes: split validation must also reject new contacts.
+		return minx <= b.maxx && maxx >= b.minx && minz <= b.maxz && maxz >= b.minz;
+	}
+};
+
+static bool canSplitEdge(const rcContourSet& cset, const ContourEdge& edge, const int* p)
+{
+	const int* a = edge.start();
+	const int* b = edge.end();
+	ContourBounds bounds = ContourBounds::fromEdge(a, b);
+	bounds.include(p);
+	for (int i = 0; i < cset.nconts; ++i)
+	{
+		const rcContour& c = cset.conts[i];
+		if (c.reg != edge.contour->reg)
+			continue;
+		for (int j = 0; j < c.nverts; ++j)
+		{
+			const int* u = c.verts + j*4;
+			const int* v = c.verts + next(j, c.nverts)*4;
+			if (!bounds.overlaps(ContourBounds::fromEdge(u, v)))
+				continue;
+			// Allow the existing endpoints, but no new touches or overlaps.
+			if (between(u, v, p))
+				return false;
+			if (!vequal(u, a) && !vequal(u, b) && (between(a, p, u) || between(b, p, u)))
+				return false;
+			if (intersectProp(a, p, u, v) || intersectProp(b, p, u, v))
+				return false;
+		}
+	}
+	return true;
+}
+
+struct ContourSplit
+{
+	ContourEdge edge, reverse;
+	int offset;
+	float error;
+};
+
+static void findSplit(const rcContourSet& cset, const ContourEdge& edge, ContourSplit& best)
+{
+	const int n = edge.span();
+	ContourEdge reverse = { 0, 0 };
+	if (n < 2 || !findReverseEdge(cset, edge, reverse))
+		return;
+
+	const int* a = edge.start();
+	const int* b = edge.end();
+	for (int i = 1; i < n; ++i)
+	{
+		const int* p = edge.raw(i);
+		if (collinear(a, b, p))
+			continue;
+		// Prefer the greatest deviation, as in simplifyContour.
+		const float error = distancePtSeg(p[0], p[2], a[0], a[2], b[0], b[2]);
+		if (error <= best.error || !canSplitEdge(cset, edge, p))
+			continue;
+		if (reverse.contour)
+		{
+			const int* q = reverse.raw(n-i);
+			if (!vequal(p, q) || p[1] != q[1] || !canSplitEdge(cset, reverse, q))
+				continue;
+		}
+		best.edge = edge;
+		best.reverse = reverse;
+		best.offset = i;
+		best.error = error;
+	}
+}
+
+static bool restoreVertex(const ContourEdge& edge, int offset)
+{
+	rcContour& c = *edge.contour;
+	int* verts = static_cast<int*>(rcAlloc(sizeof(int)*4*(c.nverts+1), RC_ALLOC_PERM));
+	if (!verts)
+		return false;
+	const int pos = (edge.index+1)*4;
+	memcpy(verts, c.verts, sizeof(int)*pos);
+	memcpy(verts+pos, edge.raw(offset), sizeof(int)*3);
+	verts[pos+3] = edge.rawIndex(offset);
+	memcpy(verts+pos+4, c.verts+pos, sizeof(int)*(c.nverts*4-pos));
+	rcFree(c.verts);
+	c.verts = verts;
+	++c.nverts;
+	return true;
+}
+
+// Group consecutive edges on long contours so pruning preserves the original
+// traversal order. Short contours only need the per-edge bounds.
+static const int EDGES_PER_BLOCK = 8;
+static const int MIN_BLOCKED_EDGES = 64;
+
+static void buildContourBounds(const rcContour& c, ContourBounds* edges, ContourBounds* blocks)
+{
+	for (int i = 0; i < c.nverts; ++i)
+	{
+		const int* end = c.verts + next(i, c.nverts)*4;
+		edges[i] = ContourBounds::fromEdge(c.verts + i*4, end);
+		if (c.nverts < MIN_BLOCKED_EDGES)
+			continue;
+		ContourBounds& block = blocks[i / EDGES_PER_BLOCK];
+		if (i % EDGES_PER_BLOCK == 0)
+			block = edges[i];
+		else
+			block.include(end);
+	}
+}
+
+static bool repairContourPair(rcContext* ctx, rcContourSet& cset, rcContour& a, rcContour& b,
+							  ContourBounds* edges, ContourBounds* blocks)
+{
+	int indexed = 0;
+	for (int k = 0; k < a.nverts; ++k)
+	{
+		// A split in b (including a self-intersection) shifts edge indices.
+		if (indexed != b.nverts)
+		{
+			buildContourBounds(b, edges, blocks);
+			indexed = b.nverts;
+		}
+		const ContourEdge e = { &a, k };
+		const ContourBounds bounds = (&a == &b) ? edges[k] : ContourBounds::fromEdge(e.start(), e.end());
+		int blockEnd = b.nverts < MIN_BLOCKED_EDGES ? b.nverts : 0;
+		for (int l = (&a == &b) ? k+2 : 0; l < b.nverts; ++l)
+		{
+			if (l >= blockEnd)
+			{
+				const int block = l / EDGES_PER_BLOCK;
+				blockEnd = (block+1) * EDGES_PER_BLOCK;
+				if (!bounds.overlaps(blocks[block]))
+				{
+					l = blockEnd-1;
+					continue;
+				}
+			}
+			if (!bounds.overlaps(edges[l]))
+				continue;
+			const ContourEdge f = { &b, l };
+			if (!intersectProp(e.start(), e.end(), f.start(), f.end()))
+				continue;
+
+			// A valid split removes the crossing without introducing any
+			// new ones on either side of a shared edge.
+			ContourSplit best = { { 0, 0 }, { 0, 0 }, 0, 0 };
+			findSplit(cset, e, best);
+			findSplit(cset, f, best);
+			if (!best.edge.contour)
+			{
+				ctx->log(RC_LOG_WARNING, "rcBuildContours: Cannot resolve crossing in region %d.", a.reg);
+				continue;
+			}
+			const int opposite = best.edge.span() - best.offset;
+			if (!restoreVertex(best.edge, best.offset) ||
+				(best.reverse.contour && !restoreVertex(best.reverse, opposite)))
+				return false;
+			// Insertion can shift both indices in a self-intersecting ring.
+			--k;
+			break;
+		}
+	}
+	return true;
+}
+
+// Only compare contours of the same region, before holes are bridged.
+// Vertically separated floors may legitimately overlap in XZ.
+static bool repairContourCrossings(rcContext* ctx, rcContourSet& cset)
+{
+	// Restoring vertices can grow a ring up to its original raw size.
+	int capacity = 0;
+	int maxRegion = 0;
+	for (int i = 0; i < cset.nconts; ++i)
+	{
+		capacity = rcMax(capacity, cset.conts[i].nrverts);
+		maxRegion = rcMax(maxRegion, static_cast<int>(cset.conts[i].reg));
+	}
+	if (!capacity)
+		return true;
+	const int blockCount = (capacity + EDGES_PER_BLOCK-1) / EDGES_PER_BLOCK;
+	rcScopedDelete<ContourBounds> edges(static_cast<ContourBounds*>(
+		rcAlloc(sizeof(ContourBounds)*(capacity+blockCount), RC_ALLOC_TEMP)));
+	if (!edges)
+		return false;
+	ContourBounds* blocks = edges + capacity;
+
+	// Link rings in input order so disjoint regions do not need a pairwise scan.
+	rcScopedDelete<int> nextRing(static_cast<int*>(
+		rcAlloc(sizeof(int)*(cset.nconts + maxRegion + 1), RC_ALLOC_TEMP)));
+	if (!nextRing)
+		return false;
+	int* first = nextRing + cset.nconts;
+	for (int i = 0; i <= maxRegion; ++i)
+		first[i] = -1;
+	for (int i = cset.nconts-1; i >= 0; --i)
+	{
+		const int reg = cset.conts[i].reg;
+		nextRing[i] = first[reg];
+		first[reg] = i;
+	}
+
+	for (int i = 0; i < cset.nconts; ++i)
+	{
+		rcContour& a = cset.conts[i];
+		for (int j = i; j != -1; j = nextRing[j])
+		{
+			rcContour& b = cset.conts[j];
+			if (i == j && a.nverts < 4)
+				continue;
+			if (!repairContourPair(ctx, cset, a, b, edges, blocks))
+				return false;
+		}
+	}
+	return true;
+}
 
 static bool mergeContours(rcContour& ca, rcContour& cb, int ia, int ib)
 {
@@ -995,6 +1265,24 @@ bool rcBuildContours(rcContext* ctx, const rcCompactHeightfield& chf,
 		}
 	}
 	
+	if (!repairContourCrossings(ctx, cset))
+	{
+		ctx->log(RC_LOG_ERROR, "rcBuildContours: Out of memory repairing contour crossings.");
+		return false;
+	}
+
+	// The edge flags come from the next raw point, vertex flags from this one.
+	for (int i = 0; i < cset.nconts; ++i)
+	{
+		rcContour& c = cset.conts[i];
+		for (int j = 0; j < c.nverts; ++j)
+		{
+			const int k = c.verts[j*4+3];
+			c.verts[j*4+3] = (c.rverts[next(k, c.nrverts)*4+3] & (RC_CONTOUR_REG_MASK|RC_AREA_BORDER)) |
+							 (c.rverts[k*4+3] & RC_BORDER_VERTEX);
+		}
+	}
+
 	// Merge holes if needed.
 	if (cset.nconts > 0)
 	{
