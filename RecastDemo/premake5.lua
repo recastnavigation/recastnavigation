@@ -219,8 +219,8 @@ project "Tests"
 	links {
 		"DebugUtils",
 		"DetourCrowd",
-		"Detour",
 		"DetourTileCache",
+		"Detour",
 		"Recast",
 	}
 
