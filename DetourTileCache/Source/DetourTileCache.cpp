@@ -520,6 +520,25 @@ dtStatus dtTileCache::queryTiles(const float* bmin, const float* bmax,
 	return DT_SUCCESS;
 }
 
+void dtTileCache::finishObstacleRequest(dtTileCacheObstacle* ob)
+{
+	if (ob->state == DT_OBSTACLE_PROCESSING)
+	{
+		ob->state = DT_OBSTACLE_PROCESSED;
+	}
+	else if (ob->state == DT_OBSTACLE_REMOVING)
+	{
+		ob->state = DT_OBSTACLE_EMPTY;
+		// Update salt, salt should never be zero.
+		ob->salt = (ob->salt+1) & ((1<<16)-1);
+		if (ob->salt == 0)
+			ob->salt++;
+		// Return obstacle to free list.
+		ob->next = m_nextFreeObstacle;
+		m_nextFreeObstacle = ob;
+	}
+}
+
 dtStatus dtTileCache::update(const float /*dt*/, dtNavMesh* navmesh,
 							 bool* upToDate)
 {
@@ -575,6 +594,10 @@ dtStatus dtTileCache::update(const float /*dt*/, dtNavMesh* navmesh,
 					}
 				}
 			}
+
+			// Without a touched tile there is no rebuild to finish this request.
+			if (ob->ntouched == 0)
+				finishObstacleRequest(ob);
 		}
 		
 		m_nreqs = 0;
@@ -610,23 +633,7 @@ dtStatus dtTileCache::update(const float /*dt*/, dtNavMesh* navmesh,
 				
 				// If all pending tiles processed, change state.
 				if (ob->npending == 0)
-				{
-					if (ob->state == DT_OBSTACLE_PROCESSING)
-					{
-						ob->state = DT_OBSTACLE_PROCESSED;
-					}
-					else if (ob->state == DT_OBSTACLE_REMOVING)
-					{
-						ob->state = DT_OBSTACLE_EMPTY;
-						// Update salt, salt should never be zero.
-						ob->salt = (ob->salt+1) & ((1<<16)-1);
-						if (ob->salt == 0)
-							ob->salt++;
-						// Return obstacle to free list.
-						ob->next = m_nextFreeObstacle;
-						m_nextFreeObstacle = ob;
-					}
-				}
+					finishObstacleRequest(ob);
 			}
 		}
 	}
