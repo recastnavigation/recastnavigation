@@ -297,37 +297,30 @@ static int findEdge(const int* edges, int nedges, int s, int t)
 	return EV_UNDEF;
 }
 
-static int addEdge(rcContext* ctx, int* edges, int& nedges, const int maxEdges, int s, int t, int l, int r)
+// Attach a face to the left of s-t. An existing edge was created with its
+// left side occupied, so it can only be used once more, in reverse.
+static bool addEdge(int* edges, int& nedges, const int maxEdges, int s, int t, int face)
 {
-	if (nedges >= maxEdges)
+	const int i = findEdge(edges, nedges, s, t);
+	if (i != EV_UNDEF)
 	{
-		ctx->log(RC_LOG_ERROR, "addEdge: Too many edges (%d/%d).", nedges, maxEdges);
-		return EV_UNDEF;
+		int* edge = &edges[i*4];
+		if (face == EV_HULL || edge[0] != t || edge[3] != EV_UNDEF)
+			return false;
+		edge[3] = face;
+		return true;
 	}
-	
-	// Add edge if not already in the triangulation.
-	int e = findEdge(edges, nedges, s, t);
-	if (e == EV_UNDEF)
-	{
-		int* edge = &edges[nedges*4];
-		edge[0] = s;
-		edge[1] = t;
-		edge[2] = l;
-		edge[3] = r;
-		return nedges++;
-	}
-	else
-	{
-		return EV_UNDEF;
-	}
-}
 
-static void updateLeftFace(int* e, int s, int t, int f)
-{
-	if (e[0] == s && e[1] == t && e[2] == EV_UNDEF)
-		e[2] = f;
-	else if (e[1] == s && e[0] == t && e[3] == EV_UNDEF)
-		e[3] = f;
+	if (nedges >= maxEdges)
+		return false;
+
+	int* edge = &edges[nedges*4];
+	edge[0] = s;
+	edge[1] = t;
+	edge[2] = face;
+	edge[3] = EV_UNDEF;
+	++nedges;
+	return true;
 }
 
 static int overlapSegSeg2d(const float* a, const float* b, const float* c, const float* d)
@@ -359,124 +352,86 @@ static bool overlapEdges(const float* pts, const int* edges, int nedges, int s1,
 	return false;
 }
 
-static void completeFacet(rcContext* ctx, const float* pts, int npts, int* edges, int& nedges, const int maxEdges, int& nfaces, int e)
+static int findFacetPoint(const float* pts, int npts, const int* edges, int nedges,
+						  int s, int t, bool checkAllEdges)
 {
 	static const float EPS = 1e-5f;
-	
-	int* edge = &edges[e*4];
-	
-	// Cache s and t.
-	int s,t;
-	if (edge[2] == EV_UNDEF)
-	{
-		s = edge[0];
-		t = edge[1];
-	}
-	else if (edge[3] == EV_UNDEF)
-	{
-		s = edge[1];
-		t = edge[0];
-	}
-	else
-	{
-	    // Edge already completed.
-	    return;
-	}
-    
+
 	// Find best point on left of edge.
-	int pt = npts;
+	int pt = EV_UNDEF;
 	float c[3] = {0,0,0};
 	float r = -1;
 	for (int u = 0; u < npts; ++u)
 	{
 		if (u == s || u == t) continue;
-		if (vcross2(&pts[s*3], &pts[t*3], &pts[u*3]) > EPS)
+		if (vcross2(&pts[s*3], &pts[t*3], &pts[u*3]) <= EPS)
+			continue;
+
+		bool checkEdges = checkAllEdges;
+		if (r >= 0)
 		{
-			if (r < 0)
-			{
-				// The circle is not updated yet, do it now.
-				pt = u;
-				circumCircle(&pts[s*3], &pts[t*3], &pts[u*3], c, r);
-				continue;
-			}
 			const float d = vdist2(c, &pts[u*3]);
 			const float tol = 0.001f;
 			if (d > r*(1+tol))
-			{
-				// Outside current circumcircle, skip.
 				continue;
-			}
-			else if (d < r*(1-tol))
-			{
-				// Inside safe circumcircle, update circle.
-				pt = u;
-				circumCircle(&pts[s*3], &pts[t*3], &pts[u*3], c, r);
-			}
-			else
-			{
-				// Inside epsilon circum circle, do extra tests to make sure the edge is valid.
-				// s-u and t-u cannot overlap with s-pt nor t-pt if they exists.
-				if (overlapEdges(pts, edges, nedges, s,u))
-					continue;
-				if (overlapEdges(pts, edges, nedges, t,u))
-					continue;
-				// Edge is valid.
-				pt = u;
-				circumCircle(&pts[s*3], &pts[t*3], &pts[u*3], c, r);
-			}
+			// Normally only points near the circumcircle need an overlap test.
+			checkEdges = checkEdges || d >= r*(1-tol);
 		}
+		if (checkEdges && (overlapEdges(pts, edges, nedges, s, u) ||
+						   overlapEdges(pts, edges, nedges, t, u)))
+			continue;
+
+		pt = u;
+		circumCircle(&pts[s*3], &pts[t*3], &pts[u*3], c, r);
 	}
-	
-	// Add new triangle or update edge info if s-t is on hull.
-	if (pt < npts)
-	{
-		// Update face information of edge being completed.
-		updateLeftFace(&edges[e*4], s, t, nfaces);
-		
-		// Add new edge or update face info of old edge.
-		e = findEdge(edges, nedges, pt, s);
-		if (e == EV_UNDEF)
-		    addEdge(ctx, edges, nedges, maxEdges, pt, s, nfaces, EV_UNDEF);
-		else
-		    updateLeftFace(&edges[e*4], pt, s, nfaces);
-		
-		// Add new edge or update face info of old edge.
-		e = findEdge(edges, nedges, t, pt);
-		if (e == EV_UNDEF)
-		    addEdge(ctx, edges, nedges, maxEdges, t, pt, nfaces, EV_UNDEF);
-		else
-		    updateLeftFace(&edges[e*4], t, pt, nfaces);
-		
-		nfaces++;
-	}
-	else
-	{
-		updateLeftFace(&edges[e*4], s, t, EV_HULL);
-	}
+	return pt;
 }
 
-static void delaunayHull(rcContext* ctx, const int npts, const float* pts,
-						 const int nhull, const int* hull,
+static bool buildDelaunayEdges(const float* pts, int npts, const int* hull, int nhull,
+							   int* edges, int maxEdges, int expectedFaces, bool checkAllEdges)
+{
+	int nedges = 0;
+	for (int i = 0, j = nhull-1; i < nhull; j=i++)
+	{
+		if (!addEdge(edges, nedges, maxEdges, hull[j], hull[i], EV_HULL))
+			return false;
+	}
+
+	int nfaces = 0;
+	for (int i = 0; i < nedges; ++i)
+	{
+		int* edge = &edges[i*4];
+		if (edge[3] != EV_UNDEF)
+			continue;
+
+		// Reverse the edge to fill its right side.
+		const int s = edge[1];
+		const int t = edge[0];
+		const int pt = findFacetPoint(pts, npts, edges, nedges, s, t, checkAllEdges);
+		if (pt == EV_UNDEF ||
+			!addEdge(edges, nedges, maxEdges, pt, s, nfaces) ||
+			!addEdge(edges, nedges, maxEdges, t, pt, nfaces))
+			return false;
+		edge[3] = nfaces++;
+	}
+	return nedges == maxEdges && nfaces == expectedFaces;
+}
+
+static bool delaunayHull(const int npts, const float* pts, const int nhull, const int* hull,
 						 rcTempVector<int>& tris, rcTempVector<int>& edges)
 {
-	int nfaces = 0;
-	int nedges = 0;
-	const int maxEdges = npts*10;
-	edges.resize(maxEdges*4);
-	
-	for (int i = 0, j = nhull-1; i < nhull; j=i++)
-		addEdge(ctx, &edges[0], nedges, maxEdges, hull[j],hull[i], EV_HULL, EV_UNDEF);
-	
-	int currentEdge = 0;
-	while (currentEdge < nedges)
-	{
-		if (edges[currentEdge*4+2] == EV_UNDEF)
-			completeFacet(ctx, pts, npts, &edges[0], nedges, maxEdges, nfaces, currentEdge);
-		if (edges[currentEdge*4+3] == EV_UNDEF)
-			completeFacet(ctx, pts, npts, &edges[0], nedges, maxEdges, nfaces, currentEdge);
-		currentEdge++;
-	}
-	
+	// A triangulated disk with nhull boundary vertices has exactly these counts.
+	const int nedges = 3*npts - nhull - 3;
+	const int nfaces = 2*npts - nhull - 2;
+	edges.resize(nedges*4);
+
+	// Nearly cocircular points can select incompatible diagonals on successive
+	// edges. Retry only a failed triangulation, checking both new edges even
+	// for the first candidate and candidates inside the circumcircle.
+	if (!buildDelaunayEdges(pts, npts, hull, nhull, &edges[0], nedges, nfaces, false) &&
+		!buildDelaunayEdges(pts, npts, hull, nhull, &edges[0], nedges, nfaces, true))
+		return false;
+
 	// Create tris
 	tris.resize(nfaces*4);
 	for (int i = 0; i < nfaces*4; ++i)
@@ -515,20 +470,7 @@ static void delaunayHull(rcContext* ctx, const int npts, const float* pts,
 		}
 	}
 	
-	for (int i = 0; i < tris.size()/4; ++i)
-	{
-		int* t = &tris[i*4];
-		if (t[0] == -1 || t[1] == -1 || t[2] == -1)
-		{
-			ctx->log(RC_LOG_WARNING, "delaunayHull: Removing dangling face %d [%d,%d,%d].", i, t[0],t[1],t[2]);
-			t[0] = tris[tris.size()-4];
-			t[1] = tris[tris.size()-3];
-			t[2] = tris[tris.size()-2];
-			t[3] = tris[tris.size()-1];
-			tris.resize(tris.size()-4);
-			--i;
-		}
-	}
+	return true;
 }
 
 // Calculate minimum extend of the polygon.
@@ -899,9 +841,12 @@ static bool buildPolyDetail(rcContext* ctx, const float* in, const int nin,
 			
 			// Create new triangulation.
 			// TODO: Incremental add instead of full rebuild.
-			edges.clear();
-			tris.clear();
-			delaunayHull(ctx, nverts, verts, nhull, hull, tris, edges);
+			// Keep the previous triangulation if the new sample cannot be inserted.
+			if (!delaunayHull(nverts, verts, nhull, hull, tris, edges))
+			{
+				--nverts;
+				ctx->log(RC_LOG_WARNING, "buildPolyDetail: Could not insert detail sample.");
+			}
 		}
 	}
 	
