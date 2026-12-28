@@ -277,7 +277,9 @@ static bool	inCone(int i, int j, int n, const int* verts, int* indices)
 // diagonal of P.
 static bool diagonal(int i, int j, int n, const int* verts, int* indices)
 {
-	return inCone(i, j, n, verts, indices) && diagonalie(i, j, n, verts, indices);
+	// Both endpoints have to be tested. A contour with merged holes can visit the same
+	// point more than once, and the test at v_i can't tell these copies of v_j apart.
+	return inCone(i, j, n, verts, indices) && inCone(j, i, n, verts, indices) && diagonalie(i, j, n, verts, indices);
 }
 
 
