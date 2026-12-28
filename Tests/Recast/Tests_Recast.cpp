@@ -735,6 +735,30 @@ static void checkContourEdges(const rcContourSet& set, const rcContour& contour)
 	}
 }
 
+// Region 1 meets a wall or region 3 diagonally at (9,9). Region 2
+// borders both edges of region 1 at that corner.
+static char junctionCell(int x, int z, char diagonal, bool closed)
+{
+	if (x == 0 || z == 0 || x == 17 || z == 17)
+		return '.';
+	if (!closed)
+	{
+		if (x >= 9 && x < 14 && z >= 9 && z < 14)
+			return diagonal;
+		return x+z <= 16 ? '1' : '2';
+	}
+
+	// The entire 1-2 boundary starts and ends at the same corner.
+	// Extend region 3 to the outside to avoid introducing a hole bridge.
+	if (x >= 9 && z >= 9)
+		return '3';
+	// (5,8) and (5,10) are equally far from (9,9).
+	const char* const island[] = { "2122", "1111", "1222" };
+	if (x >= 5 && x < 9 && z >= 7 && z < 10)
+		return island[z-7][x-5];
+	return '2';
+}
+
 TEST_CASE("rcBuildContours keeps simplified edges from crossing", "[recast][contours]")
 {
 	// Each column is a separate heightfield. Dots are pruned spans and digits
@@ -761,12 +785,17 @@ TEST_CASE("rcBuildContours keeps simplified edges from crossing", "[recast][cont
 	};
 	int shape = 0;
 	int repeats = 1;
+	char diagonal = 0;
+	bool closed = false;
 	SECTION("Narrow inlet") { shape = 0; }
 	SECTION("Inlet crosses a hole") { shape = 1; }
 	SECTION("Two holes") { shape = 2; }
 	SECTION("Shared boundary between two areas") { shape = 3; }
 	SECTION("Repeated inlets on a long contour") { repeats = 12; }
 	SECTION("Contour grows across the block threshold") { repeats = 11; }
+	SECTION("Shared boundary touches a wall at one corner") { diagonal = '.'; }
+	SECTION("Shared boundary touches a third region at one corner") { diagonal = '3'; }
+	SECTION("Closed shared boundary has two equally distant corners") { diagonal = '3'; closed = true; }
 
 	rcContext ctx;
 	rcHeightfield solid;
@@ -785,27 +814,41 @@ TEST_CASE("rcBuildContours keeps simplified edges from crossing", "[recast][cont
 
 	REQUIRE(rcBuildCompactHeightfield(&ctx, 1, 1, solid, field));
 	field.maxRegions = shape == 3 ? 2 : 1;
+	if (diagonal)
+		field.maxRegions = diagonal == '3' ? 3 : 2;
 	for (int z = 0; z < height; ++z)
 	{
 		for (int x = 0; x < width; ++x)
 		{
 			const int column = x == 0 || x == width-1 ? 0 : 1 + (x-1) % 16;
-			const char cell = grids[z][shape][column];
+			const char cell = diagonal ? junctionCell(x, z, diagonal, closed) : grids[z][shape][column];
 			const int i = field.cells[z*width+x].index;
 			field.spans[i].reg = cell == '.' ? 0 : cell-'0';
 			field.areas[i] = cell == '.' ? RC_WALKABLE_AREA : cell-'0';
 		}
 	}
 
-	REQUIRE(rcBuildContours(&ctx, field, 2, 72, set));
+	REQUIRE(rcBuildContours(&ctx, field, closed ? 1.5f : 2.0f, 72, set));
 	int outlines = 0;
+	bool keptJunction = false;
 	for (int i = 0; i < set.nconts; ++i)
 	{
 		const rcContour& contour = set.conts[i];
 		if (contour.nverts)
 			++outlines;
+		if (diagonal && contour.reg == 1)
+		{
+			for (int j = 0; j < contour.nverts; ++j)
+				if (contour.verts[4*j] == 9 && contour.verts[4*j+2] == 9)
+					keptJunction = true;
+		}
+		for (int j = 0; j < contour.nrverts; ++j)
+			if (contour.rverts[4*j+3] & ~(RC_CONTOUR_REG_MASK | RC_BORDER_VERTEX | RC_AREA_BORDER))
+				FAIL("Unexpected flags in raw contour");
 		checkContourEdges(set, contour);
 	}
+	if (diagonal)
+		CHECK(keptJunction);
 	REQUIRE(outlines == field.maxRegions);
 
 	// Check winding in the base mesh, before any detail sampling.

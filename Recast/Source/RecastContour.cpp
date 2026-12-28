@@ -25,9 +25,12 @@
 #include "RecastAssert.h"
 
 
+// Used only between tracing and simplification, never stored in rcContour.
+static const int CONTOUR_JUNCTION = 0x40000;
+
 static int getCornerHeight(int x, int y, int i, int dir,
 						   const rcCompactHeightfield& chf,
-						   bool& isBorderVertex)
+						   bool& isBorderVertex, bool& isJunction)
 {
 	const rcCompactSpan& s = chf.spans[i];
 	int ch = (int)s.y;
@@ -76,6 +79,15 @@ static int getCornerHeight(int x, int y, int i, int dir,
 		}
 	}
 
+	// Both edges can face the same neighbour even when a wall or a third
+	// region touches the corner diagonally. The neighbour must split its
+	// contour here, so start a new segment on this side too.
+	const unsigned int neighbour = regs[1] & RC_CONTOUR_REG_MASK;
+	isJunction = neighbour != 0 && !(neighbour & RC_BORDER_REG) &&
+				 neighbour != (regs[0] & RC_CONTOUR_REG_MASK) &&
+				 neighbour == (regs[3] & RC_CONTOUR_REG_MASK) &&
+				 neighbour != (regs[2] & RC_CONTOUR_REG_MASK);
+
 	// Check if the vertex is special edge vertex, these vertices will be removed later.
 	for (int j = 0; j < 4; ++j)
 	{
@@ -122,8 +134,9 @@ static void walkContour(int x, int y, int i,
 			// Choose the edge corner
 			bool isBorderVertex = false;
 			bool isAreaBorder = false;
+			bool isJunction = false;
 			int px = x;
-			int py = getCornerHeight(x, y, i, dir, chf, isBorderVertex);
+			int py = getCornerHeight(x, y, i, dir, chf, isBorderVertex, isJunction);
 			int pz = y;
 			switch(dir)
 			{
@@ -142,6 +155,8 @@ static void walkContour(int x, int y, int i,
 				if (area != chf.areas[ai])
 					isAreaBorder = true;
 			}
+			if (isJunction)
+				r |= CONTOUR_JUNCTION;
 			if (isBorderVertex)
 				r |= RC_BORDER_VERTEX;
 			if (isAreaBorder)
@@ -206,6 +221,13 @@ static float distancePtSeg(const int x, const int z,
 	return dx*dx + dz*dz;
 }
 
+static bool contourPointLess(const int* a, const int* b)
+{
+	if (a[0] != b[0]) return a[0] < b[0];
+	if (a[2] != b[2]) return a[2] < b[2];
+	return a[1] < b[1];
+}
+
 static void simplifyContour(rcTempVector<int>& points, rcTempVector<int>& simplified,
 							const float maxError, const int maxEdgeLen, const int buildFlags)
 {
@@ -229,7 +251,10 @@ static void simplifyContour(rcTempVector<int>& points, rcTempVector<int>& simpli
 			int ii = (i+1) % ni;
 			const bool differentRegs = (points[i*4+3] & RC_CONTOUR_REG_MASK) != (points[ii*4+3] & RC_CONTOUR_REG_MASK);
 			const bool areaBorders = (points[i*4+3] & RC_AREA_BORDER) != (points[ii*4+3] & RC_AREA_BORDER);
-			if (differentRegs || areaBorders)
+			const bool junction = (points[i*4+3] & CONTOUR_JUNCTION) != 0;
+			if (junction)
+				points[i*4+3] &= ~CONTOUR_JUNCTION;
+			if (differentRegs || areaBorders || junction)
 			{
 				simplified.push_back(points[i*4+0]);
 				simplified.push_back(points[i*4+1]);
@@ -303,9 +328,8 @@ static void simplifyContour(rcTempVector<int>& points, rcTempVector<int>& simpli
 		int maxi = -1;
 		int ci, cinc, endi;
 
-		// Traverse the segment in lexilogical order so that the
-		// max deviation is calculated similarly when traversing
-		// opposite segments.
+		// Traverse shared edges in the same order on both contours.
+		const bool closed = ax == bx && az == bz;
 		if (bx > ax || (bx == ax && bz > az))
 		{
 			cinc = 1;
@@ -328,7 +352,10 @@ static void simplifyContour(rcTempVector<int>& points, rcTempVector<int>& simpli
 			while (ci != endi)
 			{
 				float d = distancePtSeg(points[ci*4+0], points[ci*4+2], ax, az, bx, bz);
-				if (d > maxd)
+				// For a closed chain the endpoints cannot determine traversal
+				// order. Break ties by coordinates so both sides keep the same point.
+				if (d > maxd || (closed && d == maxd && maxi >= 0 &&
+								contourPointLess(&points[ci*4], &points[maxi*4])))
 				{
 					maxd = d;
 					maxi = ci;
