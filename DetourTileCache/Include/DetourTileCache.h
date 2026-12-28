@@ -210,6 +210,8 @@ private:
 	dtTileCache(const dtTileCache&);
 	dtTileCache& operator=(const dtTileCache&);
 
+	void finishObstacleRequest(dtTileCacheObstacle* ob);
+
 	enum ObstacleRequestAction
 	{
 		REQUEST_ADD,
