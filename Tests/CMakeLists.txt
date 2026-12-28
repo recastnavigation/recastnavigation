@@ -13,6 +13,16 @@ else()
 	target_compile_options(Tests PRIVATE -Wno-error)
 endif()
 
+# Catch requires RTTI and exceptions, which are disabled for library code in the root CMakeLists.txt
+if(MSVC)
+	# Replace the flags, as MSVC project files don't reliably let target options override them.
+	# This only affects targets in this directory.
+	string(REPLACE "/GR-" "/GR" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+	string(REPLACE "/EHs-c-" "/EHsc" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+else()
+	target_compile_options(Tests PRIVATE -frtti -fexceptions)
+endif()
+
 target_include_directories(Tests PRIVATE ./Contrib)
 
 target_sources(Tests PRIVATE 
