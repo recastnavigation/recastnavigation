@@ -690,3 +690,176 @@ TEST_CASE("rcRasterizeTriangles", "[recast]")
 		REQUIRE(!solid.spans[1 + 2 * width]->next);
 	}
 }
+
+static int contourCross(const int* a, const int* b, const int* c)
+{
+	return (b[0]-a[0])*(c[2]-a[2]) - (b[2]-a[2])*(c[0]-a[0]);
+}
+
+static void checkContourEdges(const rcContourSet& set, const rcContour& contour)
+{
+	for (int i = 0; i < contour.nverts; ++i)
+	{
+		const int* a = &contour.verts[4*i];
+		const int* b = &contour.verts[4*((i+1) % contour.nverts)];
+		// A hole bridge occurs twice in opposite directions. Only test proper crossings.
+		for (int j = i+2; j < contour.nverts; ++j)
+		{
+			const int* u = &contour.verts[4*j];
+			const int* v = &contour.verts[4*((j+1) % contour.nverts)];
+			const bool crosses = contourCross(a,b,u)*contourCross(a,b,v) < 0 &&
+								 contourCross(u,v,a)*contourCross(u,v,b) < 0;
+			if (crosses)
+				FAIL("Simplified edges " << i << " and " << j << " cross in region " << contour.reg);
+		}
+
+		const int neighbour = a[3] & RC_CONTOUR_REG_MASK;
+		if (!neighbour)
+			continue;
+		bool paired = false;
+		for (int j = 0; j < set.nconts; ++j)
+		{
+			const rcContour& other = set.conts[j];
+			if (other.reg != neighbour)
+				continue;
+			for (int k = 0; k < other.nverts; ++k)
+			{
+				const int* u = &other.verts[4*k];
+				const int* v = &other.verts[4*((k+1) % other.nverts)];
+				if (memcmp(a, v, 3*sizeof(int)) == 0 && memcmp(b, u, 3*sizeof(int)) == 0 &&
+					(u[3] & RC_CONTOUR_REG_MASK) == contour.reg && (u[3] & a[3] & RC_AREA_BORDER))
+					paired = true;
+			}
+		}
+		CHECK(paired);
+	}
+}
+
+// Region 1 meets a wall or region 3 diagonally at (9,9). Region 2
+// borders both edges of region 1 at that corner.
+static char junctionCell(int x, int z, char diagonal, bool closed)
+{
+	if (x == 0 || z == 0 || x == 17 || z == 17)
+		return '.';
+	if (!closed)
+	{
+		if (x >= 9 && x < 14 && z >= 9 && z < 14)
+			return diagonal;
+		return x+z <= 16 ? '1' : '2';
+	}
+
+	// The entire 1-2 boundary starts and ends at the same corner.
+	// Extend region 3 to the outside to avoid introducing a hole bridge.
+	if (x >= 9 && z >= 9)
+		return '3';
+	// (5,8) and (5,10) are equally far from (9,9).
+	const char* const island[] = { "2122", "1111", "1222" };
+	if (x >= 5 && x < 9 && z >= 7 && z < 10)
+		return island[z-7][x-5];
+	return '2';
+}
+
+TEST_CASE("rcBuildContours keeps simplified edges from crossing", "[recast][contours]")
+{
+	// Each column is a separate heightfield. Dots are pruned spans and digits
+	// are both the area and region ID. Keep partitioning out of the test.
+	const char* const grids[18][4] = {
+		{ "..................", "..................", "..................", ".................." },
+		{ ".11111.1111111111.", ".1111111111.11111.", ".1111111111111111.", ".1111111111211111." },
+		{ ".11111.1111111111.", ".11111..111.11111.", ".1111111111111111.", ".1111111111211111." },
+		{ ".11111.1111111111.", ".1111...111..1111.", ".11111111...11111.", ".1111111111221111." },
+		{ ".11111.1111111111.", ".1111...1111..111.", ".1111...11...1111.", ".1111111111122111." },
+		{ ".1111..1111111111.", ".11111...111..111.", ".1111...11..11111.", ".1111111111122111." },
+		{ ".1111..1111111111.", ".1111..1111..1111.", ".1111..111..11111.", ".1111111111112111." },
+		{ ".11111.1111111111.", ".11111...11.11111.", ".111...11...11111.", ".1111111111122111." },
+		{ ".1111..1111111111.", ".111111...1.11111.", ".111...1...111111.", ".1111111111221111." },
+		{ ".111..11111111111.", ".111111..11.11111.", ".1111..1..1111111.", ".1111111112211111." },
+		{ ".11..111111111111.", ".11111...11..1111.", ".1111..11...11111.", ".1111111111221111." },
+		{ ".11..111111111111.", ".1111..111..11111.", ".11111..11...1111.", ".1111111111121111." },
+		{ ".111..11111111111.", ".1111...11..11111.", ".11111...1...1111.", ".1111111111221111." },
+		{ ".1111.11111111111.", ".1111...1..111111.", ".11111...1..11111.", ".1111111111221111." },
+		{ ".1111111111111111.", ".1111111111111111.", ".1111111111111111.", ".1111111111111111." },
+		{ ".1111111111111111.", ".1111111111111111.", ".1111111111111111.", ".1111111111111111." },
+		{ ".1111111111111111.", ".1111111111111111.", ".1111111111111111.", ".1111111111111111." },
+		{ "..................", "..................", "..................", ".................." },
+	};
+	int shape = 0;
+	int repeats = 1;
+	char diagonal = 0;
+	bool closed = false;
+	SECTION("Narrow inlet") { shape = 0; }
+	SECTION("Inlet crosses a hole") { shape = 1; }
+	SECTION("Two holes") { shape = 2; }
+	SECTION("Shared boundary between two areas") { shape = 3; }
+	SECTION("Repeated inlets on a long contour") { repeats = 12; }
+	SECTION("Contour grows across the block threshold") { repeats = 11; }
+	SECTION("Shared boundary touches a wall at one corner") { diagonal = '.'; }
+	SECTION("Shared boundary touches a third region at one corner") { diagonal = '3'; }
+	SECTION("Closed shared boundary has two equally distant corners") { diagonal = '3'; closed = true; }
+
+	rcContext ctx;
+	rcHeightfield solid;
+	rcCompactHeightfield field;
+	rcContourSet set;
+	rcPolyMesh mesh;
+	const int height = 18;
+	const int width = 16*repeats + 2;
+	const float bmin[] = { 0, 0, 0 };
+	const float bmax[] = { float(width), 10, float(height) };
+	REQUIRE(rcCreateHeightfield(&ctx, solid, width, height, bmin, bmax, 1, 1));
+	for (int z = 0; z < height; ++z)
+		for (int x = 0; x < width; ++x)
+			if (!rcAddSpan(&ctx, solid, x, z, 0, 1, RC_WALKABLE_AREA, 1))
+				FAIL("Could not add a span to the heightfield");
+
+	REQUIRE(rcBuildCompactHeightfield(&ctx, 1, 1, solid, field));
+	field.maxRegions = shape == 3 ? 2 : 1;
+	if (diagonal)
+		field.maxRegions = diagonal == '3' ? 3 : 2;
+	for (int z = 0; z < height; ++z)
+	{
+		for (int x = 0; x < width; ++x)
+		{
+			const int column = x == 0 || x == width-1 ? 0 : 1 + (x-1) % 16;
+			const char cell = diagonal ? junctionCell(x, z, diagonal, closed) : grids[z][shape][column];
+			const int i = field.cells[z*width+x].index;
+			field.spans[i].reg = cell == '.' ? 0 : cell-'0';
+			field.areas[i] = cell == '.' ? RC_WALKABLE_AREA : cell-'0';
+		}
+	}
+
+	REQUIRE(rcBuildContours(&ctx, field, closed ? 1.5f : 2.0f, 72, set));
+	int outlines = 0;
+	bool keptJunction = false;
+	for (int i = 0; i < set.nconts; ++i)
+	{
+		const rcContour& contour = set.conts[i];
+		if (contour.nverts)
+			++outlines;
+		if (diagonal && contour.reg == 1)
+		{
+			for (int j = 0; j < contour.nverts; ++j)
+				if (contour.verts[4*j] == 9 && contour.verts[4*j+2] == 9)
+					keptJunction = true;
+		}
+		for (int j = 0; j < contour.nrverts; ++j)
+			if (contour.rverts[4*j+3] & ~(RC_CONTOUR_REG_MASK | RC_BORDER_VERTEX | RC_AREA_BORDER))
+				FAIL("Unexpected flags in raw contour");
+		checkContourEdges(set, contour);
+	}
+	if (diagonal)
+		CHECK(keptJunction);
+	REQUIRE(outlines == field.maxRegions);
+
+	// Check winding in the base mesh, before any detail sampling.
+	REQUIRE(rcBuildPolyMesh(&ctx, set, 3, mesh));
+	REQUIRE(mesh.npolys > 0);
+	for (int i = 0; i < mesh.npolys; ++i)
+	{
+		const unsigned short* poly = &mesh.polys[6*i];
+		const unsigned short* a = &mesh.verts[3*poly[0]];
+		const unsigned short* b = &mesh.verts[3*poly[1]];
+		const unsigned short* c = &mesh.verts[3*poly[2]];
+		CHECK((b[0]-a[0])*(c[2]-a[2]) < (b[2]-a[2])*(c[0]-a[0]));
+	}
+}
