@@ -746,6 +746,10 @@ void dtNavMeshQuery::queryPolygonsInTile(const dtMeshTile* tile, const float* qm
 		const float* tbmax = tile->header->bmax;
 		const float qfac = tile->header->bvQuantFactor;
 
+		// Skip the tile if the query box does not overlap its bounds.
+		if (!dtOverlapBounds(qmin, qmax, tbmin, tbmax))
+			return;
+
 		// Calculate quantized box
 		unsigned short bmin[3], bmax[3];
 		// dtClamp query box to world box.
