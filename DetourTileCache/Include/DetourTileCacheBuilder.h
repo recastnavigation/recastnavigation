@@ -137,10 +137,21 @@ dtStatus dtBuildTileCacheRegions(dtTileCacheAlloc* alloc,
 								 dtTileCacheLayer& layer,
 								 const int walkableClimb);
 
+/// Builds the contours of the regions of a tile cache layer.
+///  @param[in]		alloc			The allocator for the contours.
+///  @param[in]		layer			The layer with its regions built.
+///  @param[in]		walkableClimb	Maximum ledge height that is considered to still be traversable. [Units: vx]
+///  @param[in]		maxError		The maximum distance a simplified contour's edges should deviate from
+///  								the raw contour. [Units: vx]
+///  @param[out]	lcset			The resulting contour set.
+///  @param[in]		maxHeightError	If greater than zero, vertices are also added wherever the height of the
+///  								raw contour deviates from the simplified edge by more than this, which
+///  								keeps the polygon vertices on changes of slope such as the top and bottom
+///  								of stairs and ramps. [Units: vx (cell height)]
 dtStatus dtBuildTileCacheContours(dtTileCacheAlloc* alloc,
 								  dtTileCacheLayer& layer,
 								  const int walkableClimb, 	const float maxError,
-								  dtTileCacheContourSet& lcset);
+								  dtTileCacheContourSet& lcset, const float maxHeightError = 0.0f);
 
 dtStatus dtBuildTileCachePolyMesh(dtTileCacheAlloc* alloc,
 								  dtTileCacheContourSet& lcset,
