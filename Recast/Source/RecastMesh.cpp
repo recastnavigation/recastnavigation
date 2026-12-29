@@ -455,9 +455,114 @@ inline bool uleft(const unsigned short* a, const unsigned short* b, const unsign
 		   ((int)c[0] - (int)a[0]) * ((int)b[2] - (int)a[2]) < 0;
 }
 
+/// How far from one plane the vertices of a merged polygon may lie, or no limit when maxError is negative.
+struct rcPolyPlaneLimit
+{
+	float cs;
+	float ch;
+	float maxError;
+};
+
+/// Whether every vertex of the polygon made of pa and pb lies exactly on one plane, tested in voxel coordinates with
+/// integer arithmetic.
+static bool isMergedPolyExactlyPlanar(const unsigned short* pa, const int na, const unsigned short* pb, const int nb,
+									  const unsigned short* verts)
+{
+	const unsigned short* polys[2] = { pa, pb };
+	const int counts[2] = { na, nb };
+	const unsigned short* origin = &verts[pa[0] * 3];
+	// The normal of the first two edges from the origin that are not parallel.
+	long long normal[3] = { 0, 0, 0 };
+	long long first[3] = { 0, 0, 0 };
+	bool hasFirst = false;
+	for (int p = 0; p < 2 && normal[0] == 0 && normal[1] == 0 && normal[2] == 0; ++p)
+	{
+		for (int i = 0; i < counts[p]; ++i)
+		{
+			const unsigned short* v = &verts[polys[p][i] * 3];
+			const long long d[3] = { (long long)v[0] - origin[0], (long long)v[1] - origin[1], (long long)v[2] - origin[2] };
+			if (d[0] == 0 && d[1] == 0 && d[2] == 0)
+				continue;
+			if (!hasFirst)
+			{
+				first[0] = d[0]; first[1] = d[1]; first[2] = d[2];
+				hasFirst = true;
+				continue;
+			}
+			normal[0] = first[1] * d[2] - first[2] * d[1];
+			normal[1] = first[2] * d[0] - first[0] * d[2];
+			normal[2] = first[0] * d[1] - first[1] * d[0];
+			if (normal[0] != 0 || normal[1] != 0 || normal[2] != 0)
+				break;
+		}
+	}
+	for (int p = 0; p < 2; ++p)
+	{
+		for (int i = 0; i < counts[p]; ++i)
+		{
+			const unsigned short* v = &verts[polys[p][i] * 3];
+			const long long dot = normal[0] * ((long long)v[0] - origin[0]) + normal[1] * ((long long)v[1] - origin[1]) +
+				normal[2] * ((long long)v[2] - origin[2]);
+			if (dot != 0)
+				return false;
+		}
+	}
+	return true;
+}
+
+/// Whether every vertex of the polygon made of pa and pb lies within the limit's height of the plane fitted to them.
+static bool isMergedPolyPlanar(const unsigned short* pa, const int na, const unsigned short* pb, const int nb,
+							   const unsigned short* verts, const rcPolyPlaneLimit& limit)
+{
+	// Newell's normal and the centroid of both polygons' vertices, in world units.
+	float normal[3] = { 0.0f, 0.0f, 0.0f };
+	float centroid[3] = { 0.0f, 0.0f, 0.0f };
+	const unsigned short* polys[2] = { pa, pb };
+	const int counts[2] = { na, nb };
+	for (int p = 0; p < 2; ++p)
+	{
+		for (int i = 0; i < counts[p]; ++i)
+		{
+			const unsigned short* va = &verts[polys[p][i] * 3];
+			const unsigned short* vb = &verts[polys[p][(i + 1) % counts[p]] * 3];
+			const float ax = va[0] * limit.cs, ay = va[1] * limit.ch, az = va[2] * limit.cs;
+			const float bx = vb[0] * limit.cs, by = vb[1] * limit.ch, bz = vb[2] * limit.cs;
+			normal[0] += (ay - by) * (az + bz);
+			normal[1] += (az - bz) * (ax + bx);
+			normal[2] += (ax - bx) * (ay + by);
+			centroid[0] += ax;
+			centroid[1] += ay;
+			centroid[2] += az;
+		}
+	}
+	const float count = (float)(na + nb);
+	centroid[0] /= count;
+	centroid[1] /= count;
+	centroid[2] /= count;
+	if (rcAbs(normal[1]) < 1e-6f)
+	{
+		return false;
+	}
+	for (int p = 0; p < 2; ++p)
+	{
+		for (int i = 0; i < counts[p]; ++i)
+		{
+			const unsigned short* v = &verts[polys[p][i] * 3];
+			const float d = normal[0] * (v[0] * limit.cs - centroid[0]) + normal[1] * (v[1] * limit.ch - centroid[1]) +
+				normal[2] * (v[2] * limit.cs - centroid[2]);
+			// The vertical distance from the plane.
+			if (rcAbs(d / normal[1]) > limit.maxError)
+			{
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
 static int getPolyMergeValue(unsigned short* pa, unsigned short* pb,
 							 const unsigned short* verts, int& ea, int& eb,
-							 const int nvp)
+							 const int nvp, const rcPolyPlaneLimit& planeLimit)
 {
 	const int na = countPolyVerts(pa, nvp);
 	const int nb = countPolyVerts(pb, nvp);
@@ -508,6 +613,11 @@ static int getPolyMergeValue(unsigned short* pa, unsigned short* pb,
 	vb = pb[eb];
 	vc = pa[(ea+2) % na];
 	if (!uleft(&verts[va*3], &verts[vb*3], &verts[vc*3]))
+		return -1;
+	
+	if (planeLimit.maxError == 0.0f && !isMergedPolyExactlyPlanar(pa, na, pb, nb, verts))
+		return -1;
+	if (planeLimit.maxError > 0.0f && !isMergedPolyPlanar(pa, na, pb, nb, verts, planeLimit))
 		return -1;
 	
 	va = pa[ea];
@@ -652,7 +762,8 @@ static bool canRemoveVertex(rcContext* ctx, rcPolyMesh& mesh, const unsigned sho
 	return true;
 }
 
-static bool removeVertex(rcContext* ctx, rcPolyMesh& mesh, const unsigned short rem, const int maxTris)
+static bool removeVertex(rcContext* ctx, rcPolyMesh& mesh, const unsigned short rem, const int maxTris,
+						 const rcPolyPlaneLimit& planeLimit)
 {
 	const int nvp = mesh.nvp;
 
@@ -915,7 +1026,7 @@ static bool removeVertex(rcContext* ctx, rcPolyMesh& mesh, const unsigned short 
 				{
 					unsigned short* pk = &polys[k*nvp];
 					int ea, eb;
-					int v = getPolyMergeValue(pj, pk, mesh.verts, ea, eb, nvp);
+					int v = getPolyMergeValue(pj, pk, mesh.verts, ea, eb, nvp, planeLimit);
 					if (v > bestMergeVal)
 					{
 						bestMergeVal = v;
@@ -980,9 +1091,19 @@ static bool removeVertex(rcContext* ctx, rcPolyMesh& mesh, const unsigned short 
 /// @see rcAllocPolyMesh, rcContourSet, rcPolyMesh, rcConfig
 bool rcBuildPolyMesh(rcContext* ctx, const rcContourSet& cset, const int nvp, rcPolyMesh& mesh)
 {
+	return rcBuildPolyMesh(ctx, cset, nvp, -1.0f, mesh);
+}
+
+bool rcBuildPolyMesh(rcContext* ctx, const rcContourSet& cset, const int nvp, const float maxPlaneError, rcPolyMesh& mesh)
+{
 	rcAssert(ctx);
 	
 	rcScopedTimer timer(ctx, RC_TIMER_BUILD_POLYMESH);
+
+	rcPolyPlaneLimit planeLimit;
+	planeLimit.cs = cset.cs;
+	planeLimit.ch = cset.ch;
+	planeLimit.maxError = maxPlaneError;
 
 	rcVcopy(mesh.bmin, cset.bmin);
 	rcVcopy(mesh.bmax, cset.bmax);
@@ -1165,7 +1286,7 @@ bool rcBuildPolyMesh(rcContext* ctx, const rcContourSet& cset, const int nvp, rc
 					{
 						unsigned short* pk = &polys[k*nvp];
 						int ea, eb;
-						int v = getPolyMergeValue(pj, pk, mesh.verts, ea, eb, nvp);
+						int v = getPolyMergeValue(pj, pk, mesh.verts, ea, eb, nvp, planeLimit);
 						if (v > bestMergeVal)
 						{
 							bestMergeVal = v;
@@ -1222,7 +1343,7 @@ bool rcBuildPolyMesh(rcContext* ctx, const rcContourSet& cset, const int nvp, rc
 		{
 			if (!canRemoveVertex(ctx, mesh, (unsigned short)i))
 				continue;
-			if (!removeVertex(ctx, mesh, (unsigned short)i, maxTris))
+			if (!removeVertex(ctx, mesh, (unsigned short)i, maxTris, planeLimit))
 			{
 				// Failed to remove vertex
 				ctx->log(RC_LOG_ERROR, "rcBuildPolyMesh: Failed to remove edge vertex %d.", i);
