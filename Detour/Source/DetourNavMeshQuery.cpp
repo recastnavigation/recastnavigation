@@ -2126,7 +2126,8 @@ dtStatus dtNavMeshQuery::moveAlongSurface(dtPolyRef startRef, const float* start
 			int nneis = 0;
 			dtPolyRef neis[MAX_NEIS];
 			
-			if (curPoly->neis[j] & DT_EXT_LINK)
+			const bool tileBorder = (curPoly->neis[j] & DT_EXT_LINK) != 0;
+			if (tileBorder)
 			{
 				// Tile border.
 				for (unsigned int k = curPoly->firstLink; k != DT_NULL_LINK; k = curTile->links[k].next)
@@ -2159,9 +2160,9 @@ dtStatus dtNavMeshQuery::moveAlongSurface(dtPolyRef startRef, const float* start
 				}
 			}
 			
-			if (!nneis)
+			// A connected tile border can still have an uncovered part or a small gap.
+			if (!nneis || tileBorder)
 			{
-				// Wall edge, calc distance.
 				const float* vj = &verts[j*3];
 				const float* vi = &verts[i*3];
 				float tseg;
@@ -2174,7 +2175,7 @@ dtStatus dtNavMeshQuery::moveAlongSurface(dtPolyRef startRef, const float* start
 					bestNode = curNode;
 				}
 			}
-			else
+			if (nneis)
 			{
 				for (int k = 0; k < nneis; ++k)
 				{
