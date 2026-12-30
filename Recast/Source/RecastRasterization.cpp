@@ -427,12 +427,12 @@ static bool rasterizeTri(const float* v0, const float* v1, const float* v2,
 			spanMin -= heightfieldBBMin[1];
 			spanMax -= heightfieldBBMin[1];
 			
-			// Skip the span if it's completely outside the heightfield bounding box
-			if (spanMax < 0.0f)
+			// Skip the span if it's completely outside the heightfield bounding box (or NaN)
+			if (!(spanMax >= 0.0f))
 			{
 				continue;
 			}
-			if (spanMin > by)
+			if (!(spanMin <= by))
 			{
 				continue;
 			}
