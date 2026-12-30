@@ -20,6 +20,7 @@
 #include "RecastAlloc.h"
 #include "RecastAssert.h"
 
+#include <limits.h> // for USHRT_MAX
 #include <string.h> // for memcpy and memset
 
 /// Sorts the given data in-place using insertion sort.
@@ -368,6 +369,43 @@ bool rcMedianFilterWalkableArea(rcContext* context, rcCompactHeightfield& compac
 	return true;
 }
 
+static bool clampAreaBoundsToGrid(const float* bmin, const float* bmax,
+                                    const rcCompactHeightfield& compactHeightfield,
+                                    int& minX, int& minY, int& minZ,
+                                    int& maxX, int& maxY, int& maxZ)
+{
+	const int xSize = compactHeightfield.width;
+	const int zSize = compactHeightfield.height;
+	if (xSize <= 0 || zSize <= 0 || !(compactHeightfield.cs > 0.0f) || !(compactHeightfield.ch > 0.0f))
+	{
+		return false;
+	}
+
+	const float fminX = (bmin[0] - compactHeightfield.bmin[0]) / compactHeightfield.cs;
+	const float fminY = (bmin[1] - compactHeightfield.bmin[1]) / compactHeightfield.ch;
+	const float fminZ = (bmin[2] - compactHeightfield.bmin[2]) / compactHeightfield.cs;
+	const float fmaxX = (bmax[0] - compactHeightfield.bmin[0]) / compactHeightfield.cs;
+	const float fmaxY = (bmax[1] - compactHeightfield.bmin[1]) / compactHeightfield.ch;
+	const float fmaxZ = (bmax[2] - compactHeightfield.bmin[2]) / compactHeightfield.cs;
+
+	// Reject NaN bounds and early-out if the volume is outside the grid.
+	if (!(fmaxX > -1.0f) || !(fminX < (float)xSize) ||
+	    !(fmaxZ > -1.0f) || !(fminZ < (float)zSize) ||
+	    !(fmaxY > -1.0f) || !(fminY < (float)(USHRT_MAX + 1)))
+	{
+		return false;
+	}
+
+	minX = (fminX <= 0.0f) ? 0 : (int)fminX;
+	maxX = (fmaxX >= (float)(xSize - 1)) ? (xSize - 1) : ((fmaxX <= 0.0f) ? 0 : (int)fmaxX);
+	minZ = (fminZ <= 0.0f) ? 0 : (int)fminZ;
+	maxZ = (fmaxZ >= (float)(zSize - 1)) ? (zSize - 1) : ((fmaxZ <= 0.0f) ? 0 : (int)fmaxZ);
+	minY = (fminY <= 0.0f) ? 0 : (int)fminY;
+	maxY = (fmaxY >= (float)USHRT_MAX) ? USHRT_MAX : ((fmaxY <= 0.0f) ? 0 : (int)fmaxY);
+
+	return minX <= maxX && minZ <= maxZ && minY <= maxY;
+}
+
 void rcMarkBoxArea(rcContext* context, const float* boxMinBounds, const float* boxMaxBounds, unsigned char areaId,
                    rcCompactHeightfield& compactHeightfield)
 {
@@ -375,29 +413,14 @@ void rcMarkBoxArea(rcContext* context, const float* boxMinBounds, const float* b
 
 	rcScopedTimer timer(context, RC_TIMER_MARK_BOX_AREA);
 
-	const int xSize = compactHeightfield.width;
-	const int zSize = compactHeightfield.height;
-	const int zStride = xSize; // For readability
+	const int zStride = compactHeightfield.width; // For readability
 
-	// Find the footprint of the box area in grid cell coordinates. 
-	int minX = (int)((boxMinBounds[0] - compactHeightfield.bmin[0]) / compactHeightfield.cs);
-	int minY = (int)((boxMinBounds[1] - compactHeightfield.bmin[1]) / compactHeightfield.ch);
-	int minZ = (int)((boxMinBounds[2] - compactHeightfield.bmin[2]) / compactHeightfield.cs);
-	int maxX = (int)((boxMaxBounds[0] - compactHeightfield.bmin[0]) / compactHeightfield.cs);
-	int maxY = (int)((boxMaxBounds[1] - compactHeightfield.bmin[1]) / compactHeightfield.ch);
-	int maxZ = (int)((boxMaxBounds[2] - compactHeightfield.bmin[2]) / compactHeightfield.cs);
-
-	// Early-out if the box is outside the bounds of the grid.
-	if (maxX < 0) { return; }
-	if (minX >= xSize) { return; }
-	if (maxZ < 0) { return; }
-	if (minZ >= zSize) { return; }
-
-	// Clamp relevant bound coordinates to the grid.
-	if (minX < 0) { minX = 0; }
-	if (maxX >= xSize) { maxX = xSize - 1; }
-	if (minZ < 0) { minZ = 0; }
-	if (maxZ >= zSize) { maxZ = zSize - 1; }
+	// Find and clamp the footprint of the box area in grid cell coordinates.
+	int minX, minY, minZ, maxX, maxY, maxZ;
+	if (!clampAreaBoundsToGrid(boxMinBounds, boxMaxBounds, compactHeightfield, minX, minY, minZ, maxX, maxY, maxZ))
+	{
+		return;
+	}
 
 	// Mark relevant cells.
 	for (int z = minZ; z <= maxZ; ++z)
@@ -437,9 +460,7 @@ void rcMarkConvexPolyArea(rcContext* context, const float* verts, const int numV
 
 	rcScopedTimer timer(context, RC_TIMER_MARK_CONVEXPOLY_AREA);
 
-	const int xSize = compactHeightfield.width;
-	const int zSize = compactHeightfield.height;
-	const int zStride = xSize; // For readability
+	const int zStride = compactHeightfield.width; // For readability
 
 	// Compute the bounding box of the polygon
 	float bmin[3];
@@ -454,25 +475,12 @@ void rcMarkConvexPolyArea(rcContext* context, const float* verts, const int numV
 	bmin[1] = minY;
 	bmax[1] = maxY;
 
-	// Compute the grid footprint of the polygon 
-	int minx = (int)((bmin[0] - compactHeightfield.bmin[0]) / compactHeightfield.cs);
-	int miny = (int)((bmin[1] - compactHeightfield.bmin[1]) / compactHeightfield.ch);
-	int minz = (int)((bmin[2] - compactHeightfield.bmin[2]) / compactHeightfield.cs);
-	int maxx = (int)((bmax[0] - compactHeightfield.bmin[0]) / compactHeightfield.cs);
-	int maxy = (int)((bmax[1] - compactHeightfield.bmin[1]) / compactHeightfield.ch);
-	int maxz = (int)((bmax[2] - compactHeightfield.bmin[2]) / compactHeightfield.cs);
-
-	// Early-out if the polygon lies entirely outside the grid.
-	if (maxx < 0) { return; }
-    if (minx >= xSize) { return; }
-    if (maxz < 0) { return; }
-    if (minz >= zSize) { return; }
-
-	// Clamp the polygon footprint to the grid
-    if (minx < 0) { minx = 0; }
-    if (maxx >= xSize) { maxx = xSize - 1; }
-    if (minz < 0) { minz = 0; }
-    if (maxz >= zSize) { maxz = zSize - 1; }
+	// Compute and clamp the grid footprint of the polygon
+	int minx, miny, minz, maxx, maxy, maxz;
+	if (!clampAreaBoundsToGrid(bmin, bmax, compactHeightfield, minx, miny, minz, maxx, maxy, maxz))
+	{
+		return;
+	}
 
 	// TODO: Optimize.
 	for (int z = minz; z <= maxz; ++z)
@@ -637,9 +645,7 @@ void rcMarkCylinderArea(rcContext* context, const float* position, const float r
 
 	rcScopedTimer timer(context, RC_TIMER_MARK_CYLINDER_AREA);
 
-	const int xSize = compactHeightfield.width;
-	const int zSize = compactHeightfield.height;
-	const int zStride = xSize; // For readability
+	const int zStride = compactHeightfield.width; // For readability
 
 	// Compute the bounding box of the cylinder
 	const float cylinderBBMin[] =
@@ -655,25 +661,12 @@ void rcMarkCylinderArea(rcContext* context, const float* position, const float r
 		position[2] + radius
 	};
 
-	// Compute the grid footprint of the cylinder
-	int minx = (int)((cylinderBBMin[0] - compactHeightfield.bmin[0]) / compactHeightfield.cs);
-	int miny = (int)((cylinderBBMin[1] - compactHeightfield.bmin[1]) / compactHeightfield.ch);
-	int minz = (int)((cylinderBBMin[2] - compactHeightfield.bmin[2]) / compactHeightfield.cs);
-	int maxx = (int)((cylinderBBMax[0] - compactHeightfield.bmin[0]) / compactHeightfield.cs);
-	int maxy = (int)((cylinderBBMax[1] - compactHeightfield.bmin[1]) / compactHeightfield.ch);
-	int maxz = (int)((cylinderBBMax[2] - compactHeightfield.bmin[2]) / compactHeightfield.cs);
-
-	// Early-out if the cylinder is completely outside the grid bounds.
-    if (maxx < 0) { return; }
-    if (minx >= xSize) { return; }
-    if (maxz < 0) { return; }
-    if (minz >= zSize) { return; }
-
-	// Clamp the cylinder bounds to the grid.
-    if (minx < 0) { minx = 0; }
-    if (maxx >= xSize) { maxx = xSize - 1; }
-    if (minz < 0) { minz = 0; }
-    if (maxz >= zSize) { maxz = zSize - 1; }
+	// Compute and clamp the grid footprint of the cylinder
+	int minx, miny, minz, maxx, maxy, maxz;
+	if (!clampAreaBoundsToGrid(cylinderBBMin, cylinderBBMax, compactHeightfield, minx, miny, minz, maxx, maxy, maxz))
+	{
+		return;
+	}
 
 	const float radiusSq = radius * radius;
 
