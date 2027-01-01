@@ -1932,9 +1932,33 @@ dtStatus dtBuildTileCachePolyMesh(dtTileCacheAlloc* alloc,
 	return DT_SUCCESS;
 }
 
+static bool clampTileCacheAreaBounds(const float fminx, const float fminy, const float fminz,
+									 const float fmaxx, const float fmaxy, const float fmaxz,
+									 const int w, const int h,
+									 int& minx, int& miny, int& minz,
+									 int& maxx, int& maxy, int& maxz)
+{
+	if (w <= 0 || h <= 0) return false;
+	if (!(fmaxx >= 0.0f) || !(fminx < (float)w)) return false;
+	if (!(fmaxz >= 0.0f) || !(fminz < (float)h)) return false;
+	if (!(fmaxy >= 0.0f) || !(fminy <= 255.0f)) return false;
+	if (!(fminx <= fmaxx) || !(fminy <= fmaxy) || !(fminz <= fmaxz)) return false;
+
+	minx = (fminx < 0.0f) ? 0 : (int)fminx;
+	maxx = (fmaxx >= (float)w) ? (w - 1) : (int)fmaxx;
+	minz = (fminz < 0.0f) ? 0 : (int)fminz;
+	maxz = (fmaxz >= (float)h) ? (h - 1) : (int)fmaxz;
+	miny = (fminy < 0.0f) ? 0 : (int)fminy;
+	maxy = (fmaxy > 255.0f) ? 255 : (int)fmaxy;
+	return (minx <= maxx) && (miny <= maxy) && (minz <= maxz);
+}
+
 dtStatus dtMarkCylinderArea(dtTileCacheLayer& layer, const float* orig, const float cs, const float ch,
 							const float* pos, const float radius, const float height, const unsigned char areaId)
 {
+	if (!(cs > 0.0f) || !(ch > 0.0f))
+		return DT_FAILURE | DT_INVALID_PARAM;
+
 	float bmin[3], bmax[3];
 	bmin[0] = pos[0] - radius;
 	bmin[1] = pos[1];
@@ -1952,22 +1976,18 @@ dtStatus dtMarkCylinderArea(dtTileCacheLayer& layer, const float* orig, const fl
 	const float px = (pos[0]-orig[0])*ics;
 	const float pz = (pos[2]-orig[2])*ics;
 	
-	int minx = (int)dtMathFloorf((bmin[0]-orig[0])*ics);
-	int miny = (int)dtMathFloorf((bmin[1]-orig[1])*ich);
-	int minz = (int)dtMathFloorf((bmin[2]-orig[2])*ics);
-	int maxx = (int)dtMathFloorf((bmax[0]-orig[0])*ics);
-	int maxy = (int)dtMathFloorf((bmax[1]-orig[1])*ich);
-	int maxz = (int)dtMathFloorf((bmax[2]-orig[2])*ics);
-
-	if (maxx < 0) return DT_SUCCESS;
-	if (minx >= w) return DT_SUCCESS;
-	if (maxz < 0) return DT_SUCCESS;
-	if (minz >= h) return DT_SUCCESS;
-	
-	if (minx < 0) minx = 0;
-	if (maxx >= w) maxx = w-1;
-	if (minz < 0) minz = 0;
-	if (maxz >= h) maxz = h-1;
+	int minx, miny, minz, maxx, maxy, maxz;
+	if (!clampTileCacheAreaBounds(
+		dtMathFloorf((bmin[0]-orig[0])*ics),
+		dtMathFloorf((bmin[1]-orig[1])*ich),
+		dtMathFloorf((bmin[2]-orig[2])*ics),
+		dtMathFloorf((bmax[0]-orig[0])*ics),
+		dtMathFloorf((bmax[1]-orig[1])*ich),
+		dtMathFloorf((bmax[2]-orig[2])*ics),
+		w, h, minx, miny, minz, maxx, maxy, maxz))
+	{
+		return DT_SUCCESS;
+	}
 	
 	for (int z = minz; z <= maxz; ++z)
 	{
@@ -1990,27 +2010,26 @@ dtStatus dtMarkCylinderArea(dtTileCacheLayer& layer, const float* orig, const fl
 dtStatus dtMarkBoxArea(dtTileCacheLayer& layer, const float* orig, const float cs, const float ch,
 					   const float* bmin, const float* bmax, const unsigned char areaId)
 {
+	if (!(cs > 0.0f) || !(ch > 0.0f))
+		return DT_FAILURE | DT_INVALID_PARAM;
+
 	const int w = (int)layer.header->width;
 	const int h = (int)layer.header->height;
 	const float ics = 1.0f/cs;
 	const float ich = 1.0f/ch;
 
-	int minx = (int)floorf((bmin[0]-orig[0])*ics);
-	int miny = (int)floorf((bmin[1]-orig[1])*ich);
-	int minz = (int)floorf((bmin[2]-orig[2])*ics);
-	int maxx = (int)floorf((bmax[0]-orig[0])*ics);
-	int maxy = (int)floorf((bmax[1]-orig[1])*ich);
-	int maxz = (int)floorf((bmax[2]-orig[2])*ics);
-	
-	if (maxx < 0) return DT_SUCCESS;
-	if (minx >= w) return DT_SUCCESS;
-	if (maxz < 0) return DT_SUCCESS;
-	if (minz >= h) return DT_SUCCESS;
-
-	if (minx < 0) minx = 0;
-	if (maxx >= w) maxx = w-1;
-	if (minz < 0) minz = 0;
-	if (maxz >= h) maxz = h-1;
+	int minx, miny, minz, maxx, maxy, maxz;
+	if (!clampTileCacheAreaBounds(
+		floorf((bmin[0]-orig[0])*ics),
+		floorf((bmin[1]-orig[1])*ich),
+		floorf((bmin[2]-orig[2])*ics),
+		floorf((bmax[0]-orig[0])*ics),
+		floorf((bmax[1]-orig[1])*ich),
+		floorf((bmax[2]-orig[2])*ics),
+		w, h, minx, miny, minz, maxx, maxy, maxz))
+	{
+		return DT_SUCCESS;
+	}
 	
 	for (int z = minz; z <= maxz; ++z)
 	{
@@ -2029,6 +2048,9 @@ dtStatus dtMarkBoxArea(dtTileCacheLayer& layer, const float* orig, const float c
 dtStatus dtMarkBoxArea(dtTileCacheLayer& layer, const float* orig, const float cs, const float ch,
 					   const float* center, const float* halfExtents, const float* rotAux, const unsigned char areaId)
 {
+	if (!(cs > 0.0f) || !(ch > 0.0f))
+		return DT_FAILURE | DT_INVALID_PARAM;
+
 	const int w = (int)layer.header->width;
 	const int h = (int)layer.header->height;
 	const float ics = 1.0f/cs;
@@ -2038,22 +2060,18 @@ dtStatus dtMarkBoxArea(dtTileCacheLayer& layer, const float* orig, const float c
 	float cz = (center[2] - orig[2])*ics;
 	
 	float maxr = 1.41f*dtMax(halfExtents[0], halfExtents[2]);
-	int minx = (int)floorf(cx - maxr*ics);
-	int maxx = (int)floorf(cx + maxr*ics);
-	int minz = (int)floorf(cz - maxr*ics);
-	int maxz = (int)floorf(cz + maxr*ics);
-	int miny = (int)floorf((center[1]-halfExtents[1]-orig[1])*ich);
-	int maxy = (int)floorf((center[1]+halfExtents[1]-orig[1])*ich);
-
-	if (maxx < 0) return DT_SUCCESS;
-	if (minx >= w) return DT_SUCCESS;
-	if (maxz < 0) return DT_SUCCESS;
-	if (minz >= h) return DT_SUCCESS;
-
-	if (minx < 0) minx = 0;
-	if (maxx >= w) maxx = w-1;
-	if (minz < 0) minz = 0;
-	if (maxz >= h) maxz = h-1;
+	int minx, miny, minz, maxx, maxy, maxz;
+	if (!clampTileCacheAreaBounds(
+		floorf(cx - maxr*ics),
+		floorf((center[1]-halfExtents[1]-orig[1])*ich),
+		floorf(cz - maxr*ics),
+		floorf(cx + maxr*ics),
+		floorf((center[1]+halfExtents[1]-orig[1])*ich),
+		floorf(cz + maxr*ics),
+		w, h, minx, miny, minz, maxx, maxy, maxz))
+	{
+		return DT_SUCCESS;
+	}
 	
 	float xhalf = halfExtents[0]*ics + 0.5f;
 	float zhalf = halfExtents[2]*ics + 0.5f;
@@ -2065,10 +2083,10 @@ dtStatus dtMarkBoxArea(dtTileCacheLayer& layer, const float* orig, const float c
 			float x2 = 2.0f*(float(x) - cx);
 			float z2 = 2.0f*(float(z) - cz);
 			float xrot = rotAux[1]*x2 + rotAux[0]*z2;
-			if (xrot > xhalf || xrot < -xhalf)
+			if (!(xrot <= xhalf && xrot >= -xhalf))
 				continue;
 			float zrot = rotAux[1]*z2 - rotAux[0]*x2;
-			if (zrot > zhalf || zrot < -zhalf)
+			if (!(zrot <= zhalf && zrot >= -zhalf))
 				continue;
 			const int y = layer.heights[x+z*w];
 			if (y < miny || y > maxy)
